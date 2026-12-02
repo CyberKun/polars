@@ -376,6 +376,9 @@ fn adbc_uri(spec: &ConnectionSpec, dialect: DialectName) -> PolarsResult<Option<
             if dialect == DialectName::Sqlite {
                 return Ok(Some(sqlite_path(&uri)?));
             }
+            if dialect == DialectName::Snowflake {
+                return Ok(Some(snowflake_dsn(&uri)));
+            }
             // an alias scheme (`pgsql://`, `tidb://`) as the one the driver reads
             let canonical = match dialect {
                 DialectName::Postgresql => &["postgresql", "postgres"][..],
@@ -400,6 +403,20 @@ fn adbc_uri(spec: &ConnectionSpec, dialect: DialectName) -> PolarsResult<Option<
         _ => polars_bail!(
             InvalidOperation: "a Python connection object can't be used with an ADBC driver"
         ),
+    }
+}
+
+/// `snowflake://user:pw@account/db?…` → `user:pw@account/db?…`: the ADBC Snowflake driver
+/// parses its `uri` as a gosnowflake DSN, which has no scheme (it reads `snowflake` as the
+/// host). Stripped as `read_database` does, with up to three slashes; the rest is kept as
+/// written, since the DSN parser doesn't percent-decode the password.
+fn snowflake_dsn(uri: &str) -> String {
+    match uri.split_once(':') {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("snowflake") => {
+            let slashes = rest.len() - rest.trim_start_matches('/').len();
+            rest[slashes.min(3)..].to_string()
+        },
+        _ => uri.to_string(),
     }
 }
 
@@ -1126,6 +1143,32 @@ mod tests {
             f("mssql://h/sales&a=b+c;d"),
             "mssql://h?database=sales%26a%3Db%2Bc%3Bd"
         );
+    }
+
+    #[test]
+    fn snowflake_uri_is_passed_without_its_scheme() {
+        let f = snowflake_dsn;
+        assert_eq!(
+            f("snowflake://u:p@acct?warehouse=wh"),
+            "u:p@acct?warehouse=wh"
+        );
+        assert_eq!(f("snowflake:///acct/db/sch"), "acct/db/sch");
+        assert_eq!(f("Snowflake:acct"), "acct");
+        // the password as written: the DSN parser doesn't decode it
+        assert_eq!(f("snowflake://u:p%40ss@acct/db"), "u:p%40ss@acct/db");
+        assert_eq!(f("u:p@acct"), "u:p@acct");
+
+        let spec = ConnectionSpec::new(ConnectionTarget::Uri(
+            "snowflake+adbc://u:Ab#cd/Ef9@acct/db/sch?warehouse=wh".into(),
+        ));
+        let options = connect_options(&spec, DialectName::Snowflake).unwrap();
+        assert_eq!(options[0].0.as_c_str(), ADBC_OPTION_URI);
+        assert_eq!(
+            options[0].1.to_str().unwrap(),
+            "u:Ab#cd/Ef9@acct/db/sch?warehouse=wh"
+        );
+        // the password is still scrubbed from driver errors
+        assert!(spec.secrets().iter().any(|s| s == "Ab#cd/Ef9"));
     }
 
     #[test]
